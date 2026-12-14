@@ -117,7 +117,9 @@ impl WasmBindgen {
             args.push("--no-demangle");
         }
 
-        if self.keep_debug {
+        // With it wasm-bindgen maps every instruction, seconds on a large client, for nothing when the
+        // client has no DWARF.
+        if self.keep_debug && has_dwarf(&self.input_path)? {
             args.push("--keep-debug");
         }
 
@@ -159,7 +161,14 @@ impl WasmBindgen {
         tracing::debug!("wasm-bindgen: {:#?}", args);
 
         // Run bindgen
-        let output = Command::new(binary).args(args).output().await?;
+        //
+        // mimalloc (see `install_mimalloc`) asks for huge pages, and on fragmented memory the kernel
+        // spends minutes making them. Other builds of wasm-bindgen ignore the variable.
+        let output = Command::new(binary)
+            .env("MIMALLOC_ALLOW_THP", "0")
+            .args(args)
+            .output()
+            .await?;
 
         // Check for errors
         if !output.stderr.is_empty() {
@@ -197,10 +206,25 @@ impl WasmBindgen {
     /// This will overwrite any existing wasm-bindgen binaries of the same version.
     ///
     /// This will attempt to install wasm-bindgen from:
-    /// 1. Direct GitHub release download.
-    /// 2. `cargo binstall` if installed.
-    /// 3. Compile from source with `cargo install`.
+    /// 1. On Linux, compile it from source with mimalloc.
+    /// 2. Direct GitHub release download.
+    /// 3. `cargo binstall` if installed.
+    /// 4. Compile from source with `cargo install`.
     async fn install(&self) -> anyhow::Result<()> {
+        if cfg!(target_os = "linux") {
+            tracing::info!(
+                "Compiling wasm-bindgen-cli@{} with a faster allocator. This happens once and takes about a minute.",
+                self.version
+            );
+            match self.install_mimalloc().await {
+                Ok(()) => return Ok(()),
+                Err(e) => tracing::warn!(
+                    "Failed to compile wasm-bindgen-cli@{}, using its release: {e}",
+                    self.version
+                ),
+            }
+        }
+
         // Attempt installation from GitHub
         if let Err(e) = self.install_github().await {
             tracing::error!("Failed to install wasm-bindgen-cli@{}: {e}", self.version);
@@ -236,6 +260,64 @@ impl WasmBindgen {
             "wasm-bindgen-cli@{} was successfully installed from source.",
             self.version
         );
+
+        Ok(())
+    }
+
+    /// The Linux release is a static musl build: musl's allocator makes its threads wait for each other,
+    /// so 32 of them took as long as one (71-88 s on a 115 MB client, 9 s with mimalloc). This is the same
+    /// version from crates.io, called from a `main` of our own that sets the allocator.
+    async fn install_mimalloc(&self) -> anyhow::Result<()> {
+        let dir = TempDir::new()?;
+        std::fs::create_dir(dir.path().join("src"))?;
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            format!(
+                r#"[package]
+name = "wasm-bindgen"
+version = "{version}"
+edition = "2021"
+
+[dependencies]
+wasm-bindgen-cli = "={version}"
+mimalloc = {{ version = "0.1", default-features = false }}
+
+[workspace]
+"#,
+                version = self.version
+            ),
+        )?;
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            r#"#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() {
+    if let Err(e) = wasm_bindgen_cli::wasm_bindgen::run_cli_with_args(std::env::args_os()) {
+        eprintln!("error: {e:?}");
+        std::process::exit(1);
+    }
+}
+"#,
+        )?;
+
+        let target = dir.path().join("target");
+        let output = Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(dir.path())
+            .env("CARGO_TARGET_DIR", &target)
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(anyhow!("{}", String::from_utf8_lossy(&output.stderr)));
+        }
+
+        // Renamed into place, so another dx never runs half a file.
+        let binary_path = self.get_binary_path()?;
+        let partial = binary_path.with_extension(std::process::id().to_string());
+        std::fs::copy(target.join("release").join("wasm-bindgen"), &partial)?;
+        std::fs::rename(&partial, &binary_path)?;
 
         Ok(())
     }
@@ -406,7 +488,13 @@ impl WasmBindgen {
     }
 
     fn install_dir(&self) -> anyhow::Result<PathBuf> {
-        let dir = Workspace::tools_dir().join(format!("wasm-bindgen-{}", self.version));
+        // A folder of its own on Linux: `wasm-bindgen-<version>` may hold the slow release already.
+        let suffix = if cfg!(target_os = "linux") {
+            "-mimalloc"
+        } else {
+            ""
+        };
+        let dir = Workspace::tools_dir().join(format!("wasm-bindgen-{}{suffix}", self.version));
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -454,6 +542,19 @@ impl WasmBindgen {
             self.version, self.version, platform
         ))
     }
+}
+
+/// Whether a wasm file has DWARF debug info.
+fn has_dwarf(wasm: &Path) -> anyhow::Result<bool> {
+    let bytes = std::fs::read(wasm)?;
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        if let wasmparser::Payload::CustomSection(section) = payload?
+            && section.name().starts_with(".debug_")
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
