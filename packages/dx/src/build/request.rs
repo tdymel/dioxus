@@ -773,14 +773,12 @@ impl BuildRequest {
         }
 
         // When we do android builds we need to make sure we link against the android libraries
-        // We also `--export-dynamic` to make sure we can do shenanigans like `dlsym` the `main` symbol
         if matches!(bundle, BundleFormat::Android) {
             rustflags.flags.extend([
                 "-Clink-arg=-landroid".to_string(),
                 "-Clink-arg=-llog".to_string(),
                 "-Clink-arg=-lOpenSLES".to_string(),
                 "-Clink-arg=-lc++abi".to_string(),
-                "-Clink-arg=-Wl,--export-dynamic".to_string(),
                 // Android 15+ devices can use 16 KB pages. NDK r28+ aligns to 16 KB by default,
                 // but older NDK versions use 4 KB, so set it explicitly.
                 "-Clink-arg=-Wl,-z,max-page-size=16384".to_string(),
@@ -1774,6 +1772,26 @@ impl BuildRequest {
         // https://stackoverflow.com/questions/68481401/debugging-a-prebuilt-shared-library-in-android-studio
         if self.bundle == BundleFormat::Android {
             cargo_args.push("-Clink-arg=-Wl,--build-id=sha1".to_string());
+
+            // What's looked up by name at runtime: `main` (`dlsym`), the JNI functions, and the metadata we read.
+            // `--export-dynamic` exports every function instead, which is also what keeps the linker from
+            // dropping the unused ones: a large app was twice its size. Hot patches are linked against any of them.
+            // Another symbol an app looks up by name: `-Clink-arg=-Wl,--export-dynamic-symbol=<name>`.
+            match build_mode {
+                BuildMode::Base => {
+                    cargo_args.extend(
+                        ["main", "Java_*", "JNI_*", "__ASSETS__*"].map(|symbol| {
+                            format!("-Clink-arg=-Wl,--export-dynamic-symbol={symbol}")
+                        }),
+                    );
+                    if self.strips_at_link(build_mode) {
+                        cargo_args.push("-Clink-arg=-Wl,--strip-all".to_string());
+                    }
+                }
+                BuildMode::Thin { .. } | BuildMode::Fat => {
+                    cargo_args.push("-Clink-arg=-Wl,--export-dynamic".to_string())
+                }
+            }
         }
 
         // Handle frameworks/dylibs by setting the rpath
@@ -1966,11 +1984,19 @@ impl BuildRequest {
         Ok(env_vars)
     }
 
+    /// Whether the linker leaves the symbols out, instead of us once the assets are read: those are exported
+    /// on Android. The names take longer to write and strip than the rest of an unoptimized app takes to link.
+    fn strips_at_link(&self, mode: &BuildMode) -> bool {
+        self.bundle == BundleFormat::Android
+            && matches!(mode, BuildMode::Base)
+            && self.get_strip_setting() == StripSetting::Symbols
+    }
+
     /// Post-process the final binary.
     /// Strip the final binary after extracting all assets with rustc-objcopy
     async fn post_process_executable(&self, artifacts: &BuildArtifacts) -> Result<()> {
         // Never strip the binary if we are going to bundle split it
-        if self.wasm_split {
+        if self.wasm_split || self.strips_at_link(&artifacts.mode) {
             return Ok(());
         }
 
