@@ -75,6 +75,14 @@ impl ToTokens for AssetParser {
 
 impl AssetParser {
     pub(crate) fn expand_asset_tokens(&self, asset: &Path) -> proc_macro2::TokenStream {
+        // Diggd: several checkouts share one build cache, so no checkout's own path may end up in a
+        // crate. The bundler runs in the checkout's root, as rustc does, and finds its own file there.
+        let shared = std::env::var_os("DIGGD_SHARED_BUILD").and_then(|_| {
+            let root = dunce::canonicalize(std::env::current_dir().ok()?).ok()?;
+            Some(Path::new("/proc/self/cwd").join(asset.strip_prefix(root).ok()?))
+        });
+        let asset = shared.as_deref().unwrap_or(asset);
+
         let asset_string = asset.to_string_lossy();
         let mut asset_str = proc_macro2::Literal::string(&asset_string);
         asset_str.set_span(self.path_expr.span());
