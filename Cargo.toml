@@ -115,7 +115,7 @@ members = [
     "examples/10-integrations/wgpu-texture",
     "examples/10-integrations/native-headless",
 ]
-exclude = ["packages/stores/tests/visibility-helper"]
+exclude = ["packages/stores/tests/visibility-helper", "vendor"]
 
 
 [workspace.package]
@@ -1128,3 +1128,8 @@ doc-scrape-examples = true
 [[example]]
 name = "__scrape_example_list"
 path = "examples/scripts/scrape_examples.rs"
+
+# This fork's: wry with its own fix. A workspace using the fork patches wry the same way. Drop it once
+# dioxus-desktop and dx move past 0.57.1: 0.57.2 has half of the fix, but leaves this dx's Android app blank.
+[patch.crates-io]
+wry = { path = "vendor/wry" }
