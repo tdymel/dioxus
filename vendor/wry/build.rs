@@ -107,7 +107,21 @@ fn main() {
         let out_path = kotlin_out_dir.join(file.file_name());
         // Overwrite only if changed to not trigger rebuilds
         if fs::read_to_string(&out_path).map_or(true, |o| o != out) {
-          fs::write(&out_path, out).expect("Failed to write kotlin file");
+          fs::write(&out_path, &out).expect("Failed to write kotlin file");
+          // Cargo watches it (below) and takes one younger than this run's start for changed: the next build
+          // would build wry and everything above it again. A time in the past, one per content: Gradle knows a
+          // file by path, size and time, so one time for all could hide a change that keeps the size.
+          let age = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            out.hash(&mut hasher);
+            hasher.finish() % 1_000_000_000
+          };
+          fs::File::options()
+            .write(true)
+            .open(&out_path)
+            .and_then(|file| file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age)))
+            .expect("Failed to set the kotlin file's time");
         }
         println!("cargo:rerun-if-changed={}", out_path.display());
       }
