@@ -115,8 +115,11 @@ impl CommandWithPlatformOverrides<BuildArgs> {
 
         // Create the server build request if needed
         let mut server = None;
-        if matches!(self.shared.fullstack, Some(true))
-            || client.fullstack_feature_enabled()
+        // `--fullstack false` wins over the feature: a client alone, e.g. a mobile app with its server elsewhere.
+        if self
+            .shared
+            .fullstack
+            .unwrap_or_else(|| client.fullstack_feature_enabled())
             || self.server.is_some()
         {
             match self.server.as_mut() {
