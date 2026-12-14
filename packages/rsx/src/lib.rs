@@ -62,6 +62,12 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 
+/// Diggd: with `DIGGD_SHARED_BUILD` set (the agents' builds, served without a watcher) a debug `rsx!`
+/// leaves its hot-reload tables out, which were most of what it expanded to.
+pub(crate) fn without_hot_reload() -> bool {
+    std::env::var_os("DIGGD_SHARED_BUILD").is_some()
+}
+
 pub use innerlude::*;
 pub(crate) mod innerlude {
     pub use crate::attribute::*;
