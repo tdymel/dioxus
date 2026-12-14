@@ -107,8 +107,7 @@ pub fn get_webview(activity_id: ActivityId) -> Option<GlobalRef> {
   ACTIVITY_PROXY
     .lock()
     .unwrap()
-    .get(&activity_id)
-    .unwrap()
+    .get(&activity_id)?
     .webview
     .as_ref()
     .cloned()
@@ -333,13 +332,10 @@ impl<'a> MainPipe<'a> {
 
         let webview = self.env.new_global_ref(webview)?;
 
-        ACTIVITY_PROXY
-          .lock()
-          .unwrap()
-          .get_mut(&activity_id)
-          .unwrap()
-          .webview
-          .replace(webview);
+        // The activity may be gone meanwhile (Diggd's patch): nothing to keep the webview for.
+        if let Some(proxy) = ACTIVITY_PROXY.lock().unwrap().get_mut(&activity_id) {
+          proxy.webview.replace(webview);
+        }
       }
       WebViewMessage::Eval(script, callback) => {
         if let Some(webview) = get_webview(activity_id) {
