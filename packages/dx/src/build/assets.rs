@@ -705,7 +705,10 @@ fn write_serialized_bytes(
 fn manganis_symbols<'a, 'b, R: ReadRef<'a>>(
     file: &'b File<'a, R>,
 ) -> impl Iterator<Item = (Symbol<'a, 'b, R>, Section<'a, 'b, R>)> + 'b {
-    file.symbols().filter_map(move |symbol| {
+    // An executable stripped by its linker (`BuildRequest::strips_at_link`) has only what it exports.
+    let stripped = file.symbols().next().is_none();
+    let exported = file.dynamic_symbols().filter(move |_| stripped);
+    file.symbols().chain(exported).filter_map(move |symbol| {
         let name = symbol.name().ok()?;
         if !is_manganis_symbol(name) {
             return None;
