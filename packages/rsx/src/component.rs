@@ -289,7 +289,9 @@ impl Component {
             let release_value = attribute.value.to_token_stream();
 
             // In debug mode, we try to grab the value from the dynamic literal pool if possible
-            let value = if let AttributeValue::AttrLiteral(literal) = &attribute.value {
+            let value = if crate::without_hot_reload() {
+                release_value
+            } else if let AttributeValue::AttrLiteral(literal) = &attribute.value {
                 let idx = literal_ids
                     .get(dynamic_literal_index)
                     .copied()
