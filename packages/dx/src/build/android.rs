@@ -379,6 +379,13 @@ impl BuildRequest {
     }
 
     pub async fn assemble_android(&self, ctx: &BuildContext) -> Result<()> {
+        let gradle = self.gradle_exe()?;
+
+        // `DX_SKIP_GRADLE=1`: the Gradle project as written, for a script that changes it before it runs Gradle itself.
+        if std::env::var("DX_SKIP_GRADLE").is_ok_and(|skip| skip == "1") {
+            return Ok(());
+        }
+
         ctx.status_running_gradle();
 
         // When the build mode is set to release and there is an Android signature configuration, use assembleRelease
@@ -388,7 +395,7 @@ impl BuildRequest {
             "assembleDebug"
         };
 
-        let output = Command::new(self.gradle_exe()?)
+        let output = Command::new(gradle)
             .arg(build_type)
             .current_dir(self.root_dir())
             .output()
