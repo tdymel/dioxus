@@ -171,6 +171,39 @@ impl ToTokens for TemplateBody {
         // base template is the const `&'static Template` built by the shared typed view expansion.
         let hot_reload_mapping = pieces.hot_reload_template_tokens(quote! { *__vnode.template() });
 
+        // Diggd: see `without_hot_reload`.
+        if crate::without_hot_reload() {
+            tokens.append_all(quote! {
+                dioxus_core::Element::Ok({
+                    #diagnostics
+
+                    #key_warnings
+
+                    #(#view_definitions)*
+
+                    let __view = #view_expr;
+
+                    #[cfg(not(debug_assertions))]
+                    {
+                        dioxus_core::view::into_vnode_with_capacity::<
+                            #template_ops_cap,
+                            #template_string_cap,
+                            #template_dynamic_cap,
+                            _,
+                        >(__view)
+                    }
+
+                    #[cfg(debug_assertions)]
+                    {
+                        static __RUNTIME_TEMPLATE: ::std::sync::OnceLock<dioxus_core::Template> =
+                            ::std::sync::OnceLock::new();
+                        dioxus_core::view::into_vnode_cached(__view, &__RUNTIME_TEMPLATE)
+                    }
+                })
+            });
+            return;
+        }
+
         tokens.append_all(quote! {
             dioxus_core::Element::Ok({
                 #diagnostics
