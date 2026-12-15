@@ -38,6 +38,8 @@ pub(crate) struct QueryEntry {
 #[derive(Clone, Default)]
 pub(crate) struct QueryEngine {
     pub active_requests: SharedSlab<QueryEntry>,
+    /// Queries whose channel javascript has let go of, not released yet.
+    dropped: Rc<RefCell<Vec<usize>>>,
 }
 
 impl QueryEngine {
@@ -114,6 +116,19 @@ impl QueryEngine {
         }
     }
 
+    /// Release the dropped queries whose messages have all been read. Call it once the tasks their messages woke
+    /// have run.
+    pub fn release_dropped(&self) {
+        let mut slab = self.active_requests.slab.borrow_mut();
+        self.dropped.borrow_mut().retain(|&id| {
+            let unread = slab.get(id).is_some_and(|entry| !entry.channel_sender.is_empty());
+            if !unread {
+                slab.try_remove(id);
+            }
+            unread
+        });
+    }
+
     /// Send a query channel message to the correct query
     pub fn send(&self, data: QueryResult) {
         let QueryResult { id, data } = data;
@@ -130,9 +145,9 @@ impl QueryEngine {
                         let _ = sender.send(Err(data.to_string()));
                     }
                 }
-                QueryResultData::Drop => {
-                    slab.remove(id);
-                }
+                // What was sent before may not have been read yet: an event loop that was paused (Android in the
+                // background) takes the messages, the result and the drop in one go, before any task runs.
+                QueryResultData::Drop => self.dropped.borrow_mut().push(id),
                 QueryResultData::Send { data } => {
                     let _ = entry.channel_sender.unbounded_send(data);
                 }

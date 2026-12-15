@@ -454,7 +454,12 @@ impl App {
 
                 match fut.poll_unpin(&mut cx) {
                     std::task::Poll::Ready(_) => {}
-                    std::task::Poll::Pending => return,
+                    std::task::Poll::Pending => {
+                        for view in self.webviews.values() {
+                            view.desktop_context.query.release_dropped();
+                        }
+                        return;
+                    }
                 }
             }
 
