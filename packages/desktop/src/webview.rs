@@ -382,6 +382,7 @@ impl WebviewInstance {
                 cfg.custom_head,
                 cfg.custom_index,
                 cfg.root_name,
+                cfg.cross_origin_isolated,
                 asset_handlers,
                 edits
             ];
@@ -399,6 +400,7 @@ impl WebviewInstance {
                     custom_index.clone(),
                     &root_name,
                     headless,
+                    cross_origin_isolated,
                 )
             };
             // SAFETY: only moved into the protocol handler passed to wry below

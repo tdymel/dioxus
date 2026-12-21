@@ -42,9 +42,10 @@ pub(super) fn desktop_handler(
     custom_index: Option<String>,
     root_name: &str,
     headless: bool,
+    cross_origin_isolated: bool,
 ) {
     // Try to serve the index file first
-    if let Some(index_bytes) = index_request(
+    if let Some(mut index_bytes) = index_request(
         &request,
         custom_head,
         custom_index,
@@ -52,6 +53,9 @@ pub(super) fn desktop_handler(
         headless,
         edit_state,
     ) {
+        if cross_origin_isolated {
+            isolate(&mut index_bytes);
+        }
         return responder.respond(index_bytes);
     }
 
@@ -81,7 +85,12 @@ pub(super) fn desktop_handler(
     }
 
     match dioxus_asset_resolver::native::serve_asset(request.uri().path()) {
-        Ok(res) => responder.respond(res),
+        Ok(mut res) => {
+            if cross_origin_isolated {
+                isolate(&mut res);
+            }
+            responder.respond(res)
+        }
         Err(_e) => responder.respond(
             Response::builder()
                 .status(StatusCode::INTERNAL_SERVER_ERROR)
@@ -89,6 +98,20 @@ pub(super) fn desktop_handler(
                 .unwrap(),
         ),
     }
+}
+
+/// The headers that make a page cross-origin isolated
+/// (`WindowConfig::with_cross_origin_isolation`), on one of its responses.
+fn isolate(response: &mut Response<Vec<u8>>) {
+    let headers = response.headers_mut();
+    headers.insert(
+        "Cross-Origin-Opener-Policy",
+        wry::http::HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "Cross-Origin-Embedder-Policy",
+        wry::http::HeaderValue::from_static("require-corp"),
+    );
 }
 
 /// Build the index.html file we use for bootstrapping a new app

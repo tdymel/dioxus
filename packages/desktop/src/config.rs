@@ -78,6 +78,7 @@ pub struct WindowConfig {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) custom_head: Option<String>,
     pub(crate) custom_index: Option<String>,
+    pub(crate) cross_origin_isolated: bool,
     pub(crate) root_name: String,
     pub(crate) background_color: Option<(u8, u8, u8, u8)>,
     pub(crate) window_close_behavior: WindowCloseBehaviour,
@@ -117,6 +118,7 @@ impl WindowConfig {
             data_dir: None,
             custom_head: None,
             custom_index: None,
+            cross_origin_isolated: false,
             root_name: "main".to_string(),
             background_color: None,
             window_close_behavior: WindowCloseBehaviour::WindowCloses,
@@ -247,6 +249,16 @@ impl WindowConfig {
     /// This is useful for loading CSS libraries, JS libraries, etc.
     pub fn with_custom_head(mut self, head: String) -> Self {
         self.custom_head = Some(head);
+        self
+    }
+
+    /// Serve the index and the bundled assets with `Cross-Origin-Opener-Policy: same-origin` and
+    /// `Cross-Origin-Embedder-Policy: require-corp`, so the page is cross-origin isolated
+    /// (`SharedArrayBuffer`, threads in WebAssembly). Off by default: a page that embeds another
+    /// origin's resource without `Cross-Origin-Resource-Policy` then fails to load it. Responses
+    /// of the app's own asset handlers are the app's to set.
+    pub fn with_cross_origin_isolation(mut self, isolated: bool) -> Self {
+        self.cross_origin_isolated = isolated;
         self
     }
 
@@ -520,6 +532,13 @@ impl Config {
     /// This is useful for loading CSS libraries, JS libraries, etc.
     pub fn with_custom_head(mut self, head: String) -> Self {
         self.window = self.window.with_custom_head(head);
+        self
+    }
+
+    /// Serve the default window's page cross-origin isolated
+    /// ([`WindowConfig::with_cross_origin_isolation`]).
+    pub fn with_cross_origin_isolation(mut self, isolated: bool) -> Self {
+        self.window = self.window.with_cross_origin_isolation(isolated);
         self
     }
 
