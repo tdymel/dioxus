@@ -723,3 +723,48 @@ fn a_key_inside_a_block_is_the_rows() {
     // Only the first row, which had gone.
     assert_eq!(MADE.get(), 5);
 }
+
+/// A key inside a row's element is that part's own: another one makes the part anew, not the row.
+#[test]
+fn a_key_inside_a_rows_element_stays_there() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ROUND: Cell<u32> = const { Cell::new(0) };
+        static PARTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[component]
+    fn Part() -> Element {
+        use_hook(|| PARTS.set(PARTS.get() + 1));
+        rsx! {}
+    }
+
+    fn app() -> Element {
+        rsx! {
+            for row in 0..2 {
+                li {
+                    input {}
+                    {
+                        rsx! {
+                            Part { key: "{row}-{ROUND.get()}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dom = VirtualDom::new(app);
+    dom.rebuild_in_place();
+    ROUND.set(1);
+    dom.mark_dirty(ScopeId::APP);
+    let mut edits = dioxus_vdom::Mutations::default();
+    dom.render_immediate(&mut edits);
+    assert_eq!(PARTS.get(), 4);
+    let made = format!("{:?}", edits.edits);
+    assert!(
+        !made.contains("CreateElement") && !made.contains("Clone"),
+        "no `li` is made again: {made}"
+    );
+}
