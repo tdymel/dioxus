@@ -1132,26 +1132,9 @@ impl<'a> Splitter<'a> {
     fn build_call_graph(&mut self) -> Result<()> {
         let original = ModuleWithRelocations::new(self.original)?;
 
-        // Several functions can have one name: the compiler makes copies of small ones per unit
-        let by_name = |module: &Module| {
-            let mut names: HashMap<String, Vec<FunctionId>> = HashMap::new();
-            for func in module.funcs.iter() {
-                if let Some(name) = func.name.clone() {
-                    names.entry(name).or_default().push(func.id());
-                }
-            }
-            names
-        };
-        let old_names = by_name(&original.module);
-        let new_names = by_name(&self.source_module);
-
-        // wasm-bindgen writes functions sorted by size, so of several with one name any may be any
-        let mut old_to_new: HashMap<FunctionId, &Vec<FunctionId>> = HashMap::new();
-        for (name, new) in new_names.iter() {
-            for old_func in old_names.get(name).into_iter().flatten() {
-                old_to_new.insert(*old_func, new);
-            }
-        }
+        let old_names = functions_by_name(&original.module);
+        let new_names = functions_by_name(&self.source_module);
+        let old_to_new = same_named(&original.module, &new_names);
 
         let get_new = |old: &Node| -> Vec<Node> {
             match old {
@@ -1717,6 +1700,44 @@ fn parse_bytes_to_data_segment(bytes: &[u8]) -> Result<RawDataSection<'_>> {
     }
     found.sort_by_key(|symbol| (symbol.range.start, symbol.index));
 
+    let (data_symbols, data_nodes) = merge_overlapping(found);
+
+    Ok(RawDataSection {
+        data_range,
+        symbols,
+        data_symbols,
+        data_nodes,
+    })
+}
+
+type FunctionsByName = HashMap<String, Vec<FunctionId>>;
+
+/// Several functions can have one name: the compiler makes copies of small ones per unit.
+fn functions_by_name(module: &Module) -> FunctionsByName {
+    let mut names = FunctionsByName::new();
+    for func in module.funcs.iter() {
+        if let Some(name) = func.name.clone() {
+            names.entry(name).or_default().push(func.id());
+        }
+    }
+    names
+}
+
+/// What each of `old`'s functions may be in the module wasm-bindgen wrote: it sorts them by size, so of
+/// several with one name any may be any.
+fn same_named<'a>(
+    old: &Module,
+    new: &'a FunctionsByName,
+) -> HashMap<FunctionId, &'a Vec<FunctionId>> {
+    let named = |func: &walrus::Function| Some((func.id(), new.get(func.name.as_ref()?)?));
+    old.funcs.iter().filter_map(named).collect()
+}
+
+/// `found`, in the order of their bytes, as pieces that share no byte, each under its first symbol's
+/// index, and the piece of every symbol.
+fn merge_overlapping(
+    found: Vec<DataSymbol>,
+) -> (BTreeMap<usize, DataSymbol>, HashMap<usize, usize>) {
     let mut data_nodes = HashMap::new();
     let mut pieces: Vec<DataSymbol> = Vec::new();
     for symbol in found {
@@ -1735,11 +1756,65 @@ fn parse_bytes_to_data_segment(bytes: &[u8]) -> Result<RawDataSection<'_>> {
     let data_symbols = (pieces.into_iter())
         .map(|piece| (piece.index, piece))
         .collect();
+    (data_symbols, data_nodes)
+}
 
-    Ok(RawDataSection {
-        data_range,
-        symbols,
-        data_symbols,
-        data_nodes,
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use walrus::FunctionBuilder;
+
+    #[test]
+    fn data_symbols_that_share_bytes_are_one_piece() {
+        let symbol = |index, range: Range<usize>| DataSymbol {
+            index,
+            segment_offset: range.start,
+            symbol_size: range.len(),
+            range,
+            which_data_segment: 0,
+        };
+        // The same constant twice, one that runs on past it, one inside that, and one that only touches.
+        let found = vec![
+            symbol(7, 0..8),
+            symbol(9, 0..8),
+            symbol(3, 4..16),
+            symbol(5, 10..12),
+            symbol(1, 16..20),
+        ];
+        let (pieces, nodes) = merge_overlapping(found);
+        let ranges: Vec<_> = pieces
+            .iter()
+            .map(|(at, it)| (*at, it.range.clone()))
+            .collect();
+        assert_eq!(ranges, [(1, 16..20), (7, 0..16)]);
+        assert_eq!(pieces[&7].symbol_size, 16);
+        assert_eq!(
+            nodes,
+            HashMap::from([(7, 7), (9, 7), (3, 7), (5, 7), (1, 1)])
+        );
+    }
+
+    #[test]
+    fn a_function_may_be_any_of_its_name() {
+        let module = |names: &[&str]| {
+            let mut module = Module::default();
+            let ids: Vec<_> = (names.iter())
+                .map(|name| {
+                    let func = FunctionBuilder::new(&mut module.types, &[], &[]);
+                    let id = func.finish(vec![], &mut module.funcs);
+                    module.funcs.get_mut(id).name = Some(name.to_string());
+                    id
+                })
+                .collect();
+            (module, ids)
+        };
+        let (old, was) = module(&["copy", "gone", "one", "copy"]);
+        let (new, is) = module(&["one", "copy", "copy"]);
+        let names = functions_by_name(&new);
+        let found = same_named(&old, &names);
+        assert_eq!(found[&was[0]], &vec![is[1], is[2]]);
+        assert_eq!(found[&was[3]], &vec![is[1], is[2]]);
+        assert_eq!(found[&was[2]], &vec![is[0]]);
+        assert!(!found.contains_key(&was[1]));
+    }
 }
