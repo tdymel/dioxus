@@ -4,7 +4,7 @@
 use base64::Engine;
 use dioxus_vdom::CapturedError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{cell::RefCell, io::Cursor, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 #[cfg(feature = "web")]
 thread_local! {
@@ -179,6 +179,38 @@ pub fn serialize_context() -> HydrationContext {
     }
 }
 
+/// The entries behind each other, each after its length plus one as a little-endian `u32`; 0 stands for
+/// an entry without data.
+fn framed(entries: &[Option<Vec<u8>>]) -> Vec<u8> {
+    let bytes = entries.iter().flatten().map(Vec::len).sum::<usize>();
+    let mut framed = Vec::with_capacity(bytes + entries.len() * 4);
+    for entry in entries {
+        let head = entry.as_ref().map_or(0, |entry| {
+            u32::try_from(entry.len() + 1).expect("hydration data is under 4 GiB")
+        });
+        framed.extend_from_slice(&head.to_le_bytes());
+        framed.extend_from_slice(entry.as_deref().unwrap_or_default());
+    }
+    framed
+}
+
+/// What [`framed`] wrote, read back.
+fn unframed(mut framed: &[u8]) -> Vec<Option<Vec<u8>>> {
+    let mut entries = Vec::new();
+    while let Some((head, rest)) = framed.split_first_chunk::<4>() {
+        let (entry, rest) = match u32::from_le_bytes(*head) {
+            0 => (None, rest),
+            head => {
+                let (entry, rest) = rest.split_at(head as usize - 1);
+                (Some(entry.to_vec()), rest)
+            }
+        };
+        entries.push(entry);
+        framed = rest;
+    }
+    entries
+}
+
 pub(crate) struct HTMLData {
     /// The position of the cursor in the data. This is only used on the client
     pub(crate) cursor: usize,
@@ -216,7 +248,7 @@ impl HTMLData {
         debug_types: Option<Vec<String>>,
         debug_locations: Option<Vec<String>>,
     ) -> Self {
-        let data = ciborium::from_reader(Cursor::new(data)).unwrap();
+        let data = unframed(data);
         Self {
             cursor: 1,
             data,
@@ -350,10 +382,7 @@ impl HTMLData {
 
     /// Encode data as base64. This is intended to be used in the server to send data to the client.
     pub(crate) fn serialized(&self) -> SerializedHydrationData {
-        let mut serialized = Vec::new();
-        ciborium::into_writer(&self.data, &mut serialized).unwrap();
-
-        let data = base64::engine::general_purpose::STANDARD.encode(serialized);
+        let data = base64::engine::general_purpose::STANDARD.encode(framed(&self.data));
 
         #[cfg(debug_assertions)]
         let format_js_list_of_strings = |list: &[Option<String>]| {
@@ -403,7 +432,7 @@ pub struct SerializedHydrationData {
 #[derive(Debug)]
 pub enum TakeDataError {
     /// Deserializing the data failed
-    DeserializationError(ciborium::de::Error<std::io::Error>),
+    DeserializationError(serde_json::Error),
     /// No data was available
     DataNotAvailable,
     /// The server serialized a placeholder for the data, but it isn't available yet
@@ -433,6 +462,9 @@ pub fn head_element_hydration_entry() -> SerializeContextEntry<bool> {
 ///
 /// By default, all types that implement `Serialize` and `DeserializeOwned` are transportable.
 ///
+/// They travel as JSON, as a server function's answer does: a client has the code that reads them
+/// already, where a second format's took megabytes of wasm, compiled before the page answers.
+///
 /// You can also implement `Transportable` for `Result<T, dioxus_vdom::CapturedError>` where `T` is
 /// `Serialize` and `DeserializeOwned` to allow transporting results that may contain errors.
 ///
@@ -443,7 +475,7 @@ pub trait Transportable<M = ()>: 'static {
     fn transport_to_bytes(&self) -> Vec<u8>;
 
     /// Deserialize the type from a byte slice
-    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, ciborium::de::Error<std::io::Error>>
+    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error>
     where
         Self: Sized;
 }
@@ -453,16 +485,14 @@ where
     T: Serialize + DeserializeOwned + 'static,
 {
     fn transport_to_bytes(&self) -> Vec<u8> {
-        let mut serialized = Vec::new();
-        ciborium::into_writer(self, &mut serialized).unwrap();
-        serialized
+        serde_json::to_vec(self).unwrap()
     }
 
-    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, ciborium::de::Error<std::io::Error>>
+    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error>
     where
         Self: Sized,
     {
-        ciborium::from_reader(Cursor::new(bytes))
+        serde_json::from_slice(bytes)
     }
 }
 
@@ -485,16 +515,14 @@ where
                 .map_err(|e| CapturedError::from_display(e.to_string())),
         };
 
-        let mut serialized = Vec::new();
-        ciborium::into_writer(&err, &mut serialized).unwrap();
-        serialized
+        serde_json::to_vec(&err).unwrap()
     }
 
-    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, ciborium::de::Error<std::io::Error>>
+    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error>
     where
         Self: Sized,
     {
-        let err: TransportResultErr<T> = ciborium::from_reader(Cursor::new(bytes))?;
+        let err: TransportResultErr<T> = serde_json::from_slice(bytes)?;
         match err.error {
             Ok(value) => Ok(Ok(value)),
             Err(captured) => Ok(Err(anyhow::Error::msg(captured.to_string()))),
@@ -515,16 +543,50 @@ impl Transportable<TransportCapturedError> for CapturedError {
             error: self.to_string(),
         };
 
-        let mut serialized = Vec::new();
-        ciborium::into_writer(&err, &mut serialized).unwrap();
-        serialized
+        serde_json::to_vec(&err).unwrap()
     }
 
-    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, ciborium::de::Error<std::io::Error>>
+    fn transport_from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error>
     where
         Self: Sized,
     {
-        let err: TransportError = ciborium::from_reader(Cursor::new(bytes))?;
+        let err: TransportError = serde_json::from_slice(bytes)?;
         Ok(dioxus_vdom::CapturedError::msg::<String>(err.error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_entries_read_back_with_the_empty_and_the_missing_told_apart() {
+        for entries in [
+            vec![],
+            vec![None],
+            vec![
+                Some(vec![]),
+                None,
+                Some(vec![0, 255, 7]),
+                Some(vec![1; 300]),
+            ],
+        ] {
+            assert_eq!(unframed(&framed(&entries)), entries);
+        }
+    }
+
+    #[test]
+    fn values_travel_exactly() {
+        let float = 0.1f64 + 0.2;
+        let bytes = float.transport_to_bytes();
+        assert_eq!(f64::transport_from_bytes(&bytes).unwrap(), float);
+        let id = u64::MAX;
+        assert_eq!(
+            u64::transport_from_bytes(&id.transport_to_bytes()).unwrap(),
+            id
+        );
+        let failed: Result<u8, anyhow::Error> = Err(anyhow::Error::msg("why"));
+        let read = Result::<u8, anyhow::Error>::transport_from_bytes(&failed.transport_to_bytes());
+        assert_eq!(read.unwrap().unwrap_err().to_string(), "why");
     }
 }
