@@ -279,35 +279,83 @@ fn find_native_symbol_offsets<'a, R: ReadRef<'a>>(
     Ok(offsets)
 }
 
-/// Evaluate a walrus global expression to get its value.
-fn eval_walrus_global_expr(module: &walrus::Module, expr: &walrus::ConstExpr) -> Option<u64> {
-    match expr {
-        walrus::ConstExpr::Value(walrus::ir::Value::I32(value)) => Some(*value as u64),
-        walrus::ConstExpr::Value(walrus::ir::Value::I64(value)) => Some(*value as u64),
-        walrus::ConstExpr::Global(id) => {
-            let global = module.globals.get(*id);
-            if let walrus::GlobalKind::Local(pointer) = &global.kind {
-                eval_walrus_global_expr(module, pointer)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+/// The few parts of a wasm file its symbols are found by. Read without its functions: walrus builds every
+/// one of them first, seconds on a large client.
+struct WasmGlobals<'a> {
+    /// By index, imported ones first; None for one without a constant value.
+    values: Vec<Option<u64>>,
+    /// The exported ones, by name.
+    exports: Vec<(&'a str, u32)>,
+    /// Where the first data segment goes; None for a passive one.
+    first_segment: Option<u64>,
 }
 
-/// Find the value of a global export by name.
-fn find_global_export_value(module: &walrus::Module, name: &str) -> Option<u64> {
-    for export in module.exports.iter() {
-        if export.name == name {
-            if let walrus::ExportItem::Global(g) = export.item {
-                if let walrus::GlobalKind::Local(expr) = &module.globals.get(g).kind {
-                    return eval_walrus_global_expr(module, expr);
+impl<'a> WasmGlobals<'a> {
+    fn read(file_contents: &'a [u8]) -> Result<Self> {
+        use wasmparser::{DataKind, ExternalKind, Payload, TypeRef};
+
+        let mut globals = Self {
+            values: Vec::new(),
+            exports: Vec::new(),
+            first_segment: None,
+        };
+        for payload in wasmparser::Parser::new(0).parse_all(file_contents) {
+            match payload.context("Failed to parse WASM module")? {
+                Payload::ImportSection(imports) => {
+                    for import in imports.into_imports() {
+                        if matches!(import?.ty, TypeRef::Global(_)) {
+                            globals.values.push(None);
+                        }
+                    }
                 }
+                Payload::GlobalSection(section) => {
+                    for global in section {
+                        let value = globals.eval(&global?.init_expr)?;
+                        globals.values.push(value);
+                    }
+                }
+                Payload::ExportSection(section) => {
+                    for export in section {
+                        let export = export?;
+                        if export.kind == ExternalKind::Global {
+                            globals.exports.push((export.name, export.index));
+                        }
+                    }
+                }
+                Payload::DataSection(section) => {
+                    if let Some(segment) = section.into_iter().next() {
+                        if let DataKind::Active { offset_expr, .. } = segment?.kind {
+                            globals.first_segment =
+                                Some(globals.eval(&offset_expr)?.unwrap_or_default());
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        Ok(globals)
     }
-    None
+
+    /// The value of an expression that is one constant or another global's value.
+    fn eval(&self, expr: &wasmparser::ConstExpr) -> Result<Option<u64>> {
+        use wasmparser::Operator;
+
+        let mut operators = expr.get_operators_reader();
+        let value = match operators.read()? {
+            Operator::I32Const { value } => Some(value as u64),
+            Operator::I64Const { value } => Some(value as u64),
+            Operator::GlobalGet { global_index } => {
+                self.values.get(global_index as usize).copied().flatten()
+            }
+            _ => None,
+        };
+        Ok(value.filter(|_| matches!(operators.read(), Ok(Operator::End))))
+    }
+
+    fn exported(&self, name: &str) -> Option<u64> {
+        let (_, index) = self.exports.iter().find(|(export, _)| *export == name)?;
+        self.values.get(*index as usize).copied().flatten()
+    }
 }
 
 /// Find the offsets of any manganis symbols in the wasm file.
@@ -361,23 +409,13 @@ fn find_wasm_symbol_offsets<'a, R: ReadRef<'a>>(
         return Ok(Vec::new());
     }
 
-    // Parse the wasm file with walrus to find globals and exports
-    let module = walrus::Module::from_buffer(file_contents)
-        .context("Failed to parse WASM module with walrus")?;
+    let globals = WasmGlobals::read(file_contents)?;
 
     // Determine the memory base address for symbol lookup
-    let main_memory_walrus = module
-        .data
-        .iter()
-        .next()
-        .context("Failed to find main memory in WASM module")?;
-
-    let main_memory_offset = match &main_memory_walrus.kind {
-        walrus::DataKind::Active { offset, .. } => {
-            // Active segments have an explicit offset expression
-            eval_walrus_global_expr(&module, offset).unwrap_or_default()
-        }
-        walrus::DataKind::Passive => {
+    let main_memory_offset = match globals.first_segment {
+        // Active segments have an explicit offset expression
+        Some(offset) => offset,
+        None => {
             // For passive segments (bulk memory operations), there's no static offset.
             // The memory.init instruction determines placement at runtime.
             //
@@ -394,8 +432,8 @@ fn find_wasm_symbol_offsets<'a, R: ReadRef<'a>>(
             // This alignment padding exists in MEMORY but NOT in the FILE. We must
             // use the aligned TLS size for base calculation, but the file segments
             // are stored without this padding.
-            let memory_base = find_global_export_value(&module, "__memory_base");
-            let tls_size = find_global_export_value(&module, "__tls_size").unwrap_or(0);
+            let memory_base = globals.exported("__memory_base");
+            let tls_size = globals.exported("__tls_size").unwrap_or(0);
 
             // If TLS is present and segment 0 matches TLS size, remove TLS segment
             // from our file info since it's not where data symbols point
@@ -418,24 +456,15 @@ fn find_wasm_symbol_offsets<'a, R: ReadRef<'a>>(
     // Find all manganis symbols and calculate their file offsets
     let mut offsets = Vec::new();
 
-    for export in module.exports.iter() {
-        if !is_manganis_symbol(&export.name) {
+    for &(name, index) in &globals.exports {
+        if !is_manganis_symbol(name) {
             continue;
         }
 
-        let walrus::ExportItem::Global(global) = export.item else {
-            continue;
-        };
-
-        let global_data = module.globals.get(global);
-        let walrus::GlobalKind::Local(pointer) = &global_data.kind else {
-            continue;
-        };
-
-        let Some(virtual_address) = eval_walrus_global_expr(&module, pointer) else {
+        let Some(virtual_address) = globals.values.get(index as usize).copied().flatten() else {
             tracing::error!(
                 "Found __ASSETS__ symbol {:?} in WASM file, but the global expression could not be evaluated",
-                export.name
+                name
             );
             continue;
         };
