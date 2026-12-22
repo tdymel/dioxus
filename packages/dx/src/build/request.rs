@@ -3190,8 +3190,9 @@ impl BuildRequest {
                 }
 
                 if self.wasm_split {
-                    args.push(format!(r#"profile.{profile}.lto=true"#));
-                    args.push(format!(r#"profile.{profile}.debug=true"#));
+                    // The splitter reads names and relocations: a workspace this size can't afford
+                    // fat LTO and full debug info for them, and needs neither.
+                    args.push(format!(r#"profile.{profile}.strip="none""#));
                 }
             }
         }

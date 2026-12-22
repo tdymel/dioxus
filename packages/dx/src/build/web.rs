@@ -167,17 +167,23 @@ impl BuildRequest {
             // Write the chunks that contain shared imports
             // These will be in the format of chunk_0_modulename.wasm - this is hardcoded in wasm-split
             tracing::debug!("Writing split chunks to disk");
+            let mut chunk_urls = vec![];
+            let mut parts = std::collections::BTreeMap::new();
             for (idx, chunk) in modules.chunks.iter().enumerate() {
                 let path = bindgen_outdir.join(format!("chunk_{}_{}.wasm", idx, chunk.module_name));
                 wasm_opt::write_wasm(&chunk.bytes, &path, &wasm_opt_options).await?;
-                writeln!(
-                    glue,
-                    "export const __wasm_split_load_chunk_{idx} = makeLoad(\"/{base_path}/assets/{url}\", [], fusedImports);",
-                    base_path = self.base_path_or_default(),
-                    url = assets
+                let url = format!(
+                    "/{}/assets/{}",
+                    self.base_path_or_default(),
+                    assets
                         .register_asset(&path, AssetOptions::builder().into_asset_options())?
                         .bundled_path(),
+                );
+                writeln!(
+                    glue,
+                    "export const __wasm_split_load_chunk_{idx} = makeLoad(\"{url}\", [], fusedImports);",
                 )?;
+                chunk_urls.push(url);
             }
 
             // Write the modules that contain the entrypoints
@@ -196,15 +202,18 @@ impl BuildRequest {
                     .as_ref()
                     .context("generated wasm-split bindgen module has no hash id?")?;
 
-                writeln!(
-                    glue,
-                    "export const __wasm_split_load_{module}_{hash_id}_{comp_name} = makeLoad(\"/{base_path}/assets/{url}\", [{deps}], fusedImports);",
-                    module = module.module_name,
-                    base_path = self.base_path_or_default(),
-                    // Again, register this wasm with the asset system
-                    url = assets
+                // Again, register this wasm with the asset system
+                let url = format!(
+                    "/{}/assets/{}",
+                    self.base_path_or_default(),
+                    assets
                         .register_asset(&path, AssetOptions::builder().into_asset_options())?
                         .bundled_path(),
+                );
+                writeln!(
+                    glue,
+                    "export const __wasm_split_load_{module}_{hash_id}_{comp_name} = makeLoad(\"{url}\", [{deps}], fusedImports);",
+                    module = module.module_name,
                     // This time, make sure to write the dependencies of this chunk
                     // The names here are again, hardcoded in wasm-split - fix this eventually.
                     deps = module
@@ -214,7 +223,14 @@ impl BuildRequest {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )?;
+
+                let files = (module.relies_on_chunks.iter())
+                    .map(|idx| chunk_urls[*idx].clone())
+                    .chain([url])
+                    .collect::<Vec<_>>();
+                parts.insert(comp_name.clone(), files);
             }
+            writeln!(glue, "loadEarly({});", serde_json::to_string(&parts)?)?;
 
             // Write the js binding
             // It's not registered as an asset since it will get included in the main.js file

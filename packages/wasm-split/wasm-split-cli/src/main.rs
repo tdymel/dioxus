@@ -12,6 +12,7 @@ fn main() {
     match Commands::parse() {
         Commands::Split(split_args) => split(split_args),
         Commands::Validate(validate_args) => validate(validate_args),
+        Commands::Explain(args) => explain(args),
     }
 }
 
@@ -24,6 +25,33 @@ enum Commands {
     /// Validate the main module of a wasm module
     #[clap(name = "validate")]
     Validate(ValidateArgs),
+
+    /// Say how large main and the parts are, and what brings functions into main
+    #[clap(name = "explain")]
+    Explain(ExplainArgs),
+}
+
+#[derive(Parser)]
+struct ExplainArgs {
+    /// The wasm module emitted by rustc
+    original: PathBuf,
+
+    /// The wasm module emitted by wasm-bindgen
+    bindgened: PathBuf,
+
+    /// Part of a (mangled) function name, such as a crate's
+    pattern: String,
+
+    #[clap(long, default_value_t = 10)]
+    limit: usize,
+}
+
+fn explain(args: ExplainArgs) {
+    let original = std::fs::read(&args.original).expect("failed to read input file");
+    let bindgened = std::fs::read(&args.bindgened).expect("failed to read input file");
+    wasm_split_cli::Splitter::new(&original, &bindgened)
+        .unwrap()
+        .explain(&args.pattern, args.limit);
 }
 
 #[derive(Parser)]

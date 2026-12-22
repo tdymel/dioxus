@@ -15,7 +15,7 @@ use walrus::{
 };
 use wasmparser::{
     BinaryReader, Linking, LinkingSectionReader, Payload, RelocSectionReader, RelocationEntry,
-    SymbolInfo,
+    RelocationType, SymbolInfo,
 };
 
 pub const MAKE_LOAD_JS: &str = include_str!("./__wasm_split.js");
@@ -42,6 +42,9 @@ pub struct Splitter<'a> {
     _ids_to_fns: Vec<FunctionId>,
 
     shared_symbols: BTreeSet<Node>,
+    /// Data several split points reach but main doesn't. It stays in main: a module that brought its
+    /// own copy would set statics back to their start when it loads after another.
+    shared_data: HashSet<Node>,
     split_points: Vec<SplitPoint>,
     chunks: Vec<HashSet<Node>>,
     data_symbols: BTreeMap<usize, DataSymbol>,
@@ -103,6 +106,7 @@ impl<'a> Splitter<'a> {
             call_graph: Default::default(),
             parent_graph: Default::default(),
             shared_symbols: Default::default(),
+            shared_data: Default::default(),
         };
 
         module.build_call_graph()?;
@@ -191,6 +195,133 @@ impl<'a> Splitter<'a> {
         })
     }
 
+    /// What is in main and in each split point, in bytes of code, and what brings the main module's
+    /// functions that match `pattern` into it: the shortest way from a root, for finding what to cut.
+    pub fn explain(&self, pattern: &str, limit: usize) {
+        let size =
+            |graph: &HashSet<Node>| -> u64 { graph.iter().map(|node| self.size_of(node)).sum() };
+        println!(
+            "main: {} nodes, {} kB",
+            self.main_graph.len(),
+            size(&self.main_graph) / 1000
+        );
+        for split in &self.split_points {
+            let own = split
+                .reachable_graph
+                .difference(&self.main_graph)
+                .copied()
+                .collect();
+            println!(
+                "{}: reaches {} kB, {} kB not in main",
+                split.component_name,
+                size(&split.reachable_graph) / 1000,
+                size(&own) / 1000
+            );
+        }
+        let known = |node: &Node| {
+            self.main_graph.contains(node)
+                || (self.split_points.iter()).any(|split| split.reachable_graph.contains(node))
+        };
+        let unknown: HashSet<Node> = (self.source_module.funcs.iter())
+            .map(|func| Node::Function(func.id()))
+            .filter(|node| !known(node))
+            .collect();
+        let reach = reachable_graph(&self.call_graph, &unknown);
+        println!(
+            "in no graph: {} functions, {} kB, which reach {} kB",
+            unknown.len(),
+            size(&unknown) / 1000,
+            size(&reach) / 1000
+        );
+        for node in unknown
+            .iter()
+            .sorted_by_key(|node| std::cmp::Reverse(self.size_of(node)))
+            .take(limit)
+        {
+            if let Node::Function(id) = node {
+                println!(
+                    "  {} {}",
+                    self.size_of(node),
+                    self.source_module
+                        .funcs
+                        .get(*id)
+                        .name
+                        .as_deref()
+                        .unwrap_or("?")
+                );
+            }
+        }
+        for (idx, chunk) in self.chunks.iter().enumerate() {
+            let users: Vec<_> = (self.split_points.iter())
+                .filter(|split| !split.reachable_graph.is_disjoint(chunk))
+                .map(|split| split.component_name.as_str())
+                .collect();
+            println!(
+                "chunk {idx}: {} kB, for {}",
+                size(chunk) / 1000,
+                users.join(" ")
+            );
+        }
+        let mut parents = HashMap::<Node, Option<Node>>::new();
+        let mut queue: VecDeque<Node> = self.main_roots().into_iter().collect();
+        parents.extend(queue.iter().map(|root| (*root, None)));
+        while let Some(node) = queue.pop_front() {
+            for child in self.call_graph.get(&node).into_iter().flatten() {
+                if !parents.contains_key(child) {
+                    parents.insert(*child, Some(node));
+                    queue.push_back(*child);
+                }
+            }
+        }
+        // By how much code only comes in below it (the tree of shortest ways).
+        let mut below = HashMap::<Node, u64>::new();
+        for node in parents.keys() {
+            let (mut at, own) = (Some(*node), self.size_of(node));
+            while let Some(here) = at {
+                *below.entry(here).or_default() += own;
+                at = parents[&here];
+            }
+        }
+        let name = |node: &Node| match node {
+            Node::Function(id) => self
+                .source_module
+                .funcs
+                .get(*id)
+                .name
+                .clone()
+                .unwrap_or_default(),
+            Node::DataSymbol(id) => format!("data {id}"),
+        };
+        let matching = below
+            .iter()
+            .filter(|(node, _)| name(node).contains(pattern))
+            .sorted_by_key(|(_, size)| std::cmp::Reverse(**size));
+        for (node, size) in matching.take(limit) {
+            println!("\n{} kB below:", size / 1000);
+            let mut at = Some(*node);
+            while let Some(here) = at {
+                println!("  {}", name(&here));
+                at = parents[&here];
+            }
+        }
+    }
+
+    fn size_of(&self, node: &Node) -> u64 {
+        match node {
+            Node::Function(id) => match &self.source_module.funcs.get(*id).kind {
+                FunctionKind::Local(local) => local
+                    .original_range
+                    .as_ref()
+                    .map_or(0, |range| range.len() as u64),
+                _ => 0,
+            },
+            Node::DataSymbol(id) => self
+                .data_symbols
+                .get(id)
+                .map_or(0, |data| data.symbol_size as u64),
+        }
+    }
+
     /// Write the contents of the split modules to the output
     fn emit_split_module(&self, split_idx: usize) -> Result<SplitModule> {
         let split = self.split_points[split_idx].clone();
@@ -199,6 +330,7 @@ impl<'a> Splitter<'a> {
         let mut unique_symbols = split
             .reachable_graph
             .difference(&self.main_graph)
+            .filter(|node| !self.shared_data.contains(node))
             .cloned()
             .collect::<HashSet<_>>();
 
@@ -299,16 +431,18 @@ impl<'a> Splitter<'a> {
 
         let unique_symbols = &self.chunks[idx];
 
-        // The functions we'll need to import
-        let symbols_to_import: HashSet<_> = unique_symbols
-            .intersection(&self.main_graph)
+        // What it may call of main's and of the other chunks': the gc drops what it doesn't
+        let symbols_to_import: HashSet<_> = self
+            .shared_symbols
+            .iter()
+            .filter(|node| !unique_symbols.contains(node))
             .cloned()
             .collect();
 
         // Delete everything except the symbols that are reachable from this module
         let symbols_to_delete: HashSet<_> = self
             .main_graph
-            .difference(unique_symbols)
+            .difference(&symbols_to_import)
             .cloned()
             .collect();
 
@@ -345,6 +479,15 @@ impl<'a> Splitter<'a> {
             .unwrap();
 
         self.convert_shared_to_imports(&mut out, segment_start, &shared_funcs, &symbols_to_import);
+
+        // The other modules call its functions through the slots main left empty
+        self.fill_shared_slots(
+            &mut out,
+            ifunc_table_id,
+            segment_start,
+            &shared_funcs,
+            &unique_symbols,
+        );
 
         // Make sure we haven't deleted anything important....
         self.delete_main_funcs_from_split(&mut out, &symbols_to_delete);
@@ -386,6 +529,46 @@ impl<'a> Splitter<'a> {
 
                 idx += 1;
             }
+        }
+    }
+
+    fn in_a_chunk(&self, node: &Node) -> bool {
+        self.chunks.iter().any(|chunk| chunk.contains(node))
+    }
+
+    /// Put a chunk's functions where `convert_shared_to_imports` looks for them.
+    fn fill_shared_slots(
+        &self,
+        out: &mut Module,
+        table: TableId,
+        segment_start: usize,
+        ifuncs: &[Node],
+        own: &HashSet<Node>,
+    ) {
+        let mut runs: Vec<(usize, Vec<FunctionId>)> = Vec::new();
+        let functions = ifuncs.iter().filter_map(|node| match node {
+            Node::Function(id) => Some((node, *id)),
+            Node::DataSymbol(_) => None,
+        });
+        for (at, (node, id)) in functions.enumerate() {
+            if !own.contains(node) {
+                continue;
+            }
+            let slot = segment_start + self.split_points.len() + at;
+            match runs.last_mut() {
+                Some((start, run)) if *start + run.len() == slot => run.push(id),
+                _ => runs.push((slot, vec![id])),
+            }
+        }
+        for (start, run) in runs {
+            let segment = out.elements.add(
+                ElementKind::Active {
+                    table,
+                    offset: ConstExpr::Value(ir::Value::I32(start as i32)),
+                },
+                ElementItems::Functions(run),
+            );
+            out.tables.get_mut(table).elem_segments.insert(segment);
         }
     }
 
@@ -441,7 +624,12 @@ impl<'a> Splitter<'a> {
         let mut _idx = 0;
         for func in self.shared_symbols.iter() {
             if let Node::Function(id) = func {
-                ifuncs.push(*id);
+                // A chunk's comes with the chunk
+                ifuncs.push(if self.in_a_chunk(func) {
+                    dummy_func
+                } else {
+                    *id
+                });
                 _idx += 1;
             }
         }
@@ -877,29 +1065,46 @@ impl<'a> Splitter<'a> {
         }
     }
 
-    /// Accumulate any shared funcs between multiple chunks into a single residual chunk.
-    /// This prevents duplicates from being downloaded.
-    /// Eventually we need to group the chunks into smarter "communities" - ie the Louvain algorithm
-    ///
-    /// Todo: we could chunk up the main module itself! Not going to now but it would enable parallel downloads of the main chunk
+    /// Put the functions several split points use, and main doesn't, into chunks of their own: one
+    /// for each group of split points that shares enough, so a module loads nothing it has no use for
+    /// and no function comes twice. The small rest goes into one chunk all its users load.
     fn build_split_chunks(&mut self) {
-        // create a single chunk that contains all functions used by multiple modules
-        let mut funcs_used_by_chunks: HashMap<Node, HashSet<usize>> = HashMap::new();
+        /// Smaller than this, a file of its own costs more than it saves.
+        const WORTH_A_CHUNK: u64 = 256 * 1024;
+
+        let mut users: HashMap<Node, BTreeSet<usize>> = HashMap::new();
         for split in self.split_points.iter() {
-            for item in split.reachable_graph.iter() {
-                if self.main_graph.contains(item) {
-                    continue;
+            for node in split.reachable_graph.difference(&self.main_graph) {
+                if let Node::Function(_) = node {
+                    users.entry(*node).or_default().insert(split.index);
                 }
             }
         }
 
-        // Only consider funcs that are used by multiple modules - otherwise they can just stay in their respective module
-        funcs_used_by_chunks.retain(|_, v| v.len() > 1);
+        let mut groups: BTreeMap<BTreeSet<usize>, HashSet<Node>> = BTreeMap::new();
+        for (node, users) in users {
+            if users.len() > 1 {
+                groups.entry(users).or_default().insert(node);
+            }
+        }
 
-        // todo: break down this chunk if it exceeds a certain size (100kb?) by identifying different groups
+        let mut rest = HashSet::new();
+        for nodes in groups.into_values() {
+            let size: u64 = nodes.iter().map(|node| self.size_of(node)).sum();
+            if size < WORTH_A_CHUNK {
+                rest.extend(nodes);
+            } else {
+                self.chunks.push(nodes);
+            }
+        }
+        if !rest.is_empty() {
+            self.chunks.push(rest);
+        }
 
-        self.chunks
-            .push(funcs_used_by_chunks.keys().cloned().collect());
+        // Called from other modules through the table, like main's.
+        for chunk in &self.chunks {
+            self.shared_symbols.extend(chunk.iter().copied());
+        }
     }
 
     fn unused_main_symbols(&self) -> HashSet<Node> {
@@ -908,7 +1113,7 @@ impl<'a> Splitter<'a> {
             .flat_map(|split| split.reachable_graph.iter())
             .filter(|sym| {
                 // Make sure the symbol isn't in the main graph
-                if self.main_graph.contains(sym) {
+                if self.main_graph.contains(sym) || self.shared_data.contains(sym) {
                     return false;
                 }
 
@@ -927,35 +1132,33 @@ impl<'a> Splitter<'a> {
     fn build_call_graph(&mut self) -> Result<()> {
         let original = ModuleWithRelocations::new(self.original)?;
 
-        let old_names: HashMap<String, FunctionId> = original
-            .module
-            .funcs
-            .iter()
-            .flat_map(|f| Some((f.name.clone()?, f.id())))
-            .collect();
+        // Several functions can have one name: the compiler makes copies of small ones per unit
+        let by_name = |module: &Module| {
+            let mut names: HashMap<String, Vec<FunctionId>> = HashMap::new();
+            for func in module.funcs.iter() {
+                if let Some(name) = func.name.clone() {
+                    names.entry(name).or_default().push(func.id());
+                }
+            }
+            names
+        };
+        let old_names = by_name(&original.module);
+        let new_names = by_name(&self.source_module);
 
-        let new_names: HashMap<String, FunctionId> = self
-            .source_module
-            .funcs
-            .iter()
-            .flat_map(|f| Some((f.name.clone()?, f.id())))
-            .collect();
-
-        let mut old_to_new = HashMap::new();
-        let mut new_call_graph: HashMap<Node, HashSet<Node>> = HashMap::new();
-
-        for (new_name, new_func) in new_names.iter() {
-            if let Some(old_func) = old_names.get(new_name) {
-                old_to_new.insert(*old_func, new_func);
-            } else {
-                new_call_graph.insert(Node::Function(*new_func), HashSet::new());
+        // wasm-bindgen writes functions sorted by size, so of several with one name any may be any
+        let mut old_to_new: HashMap<FunctionId, &Vec<FunctionId>> = HashMap::new();
+        for (name, new) in new_names.iter() {
+            for old_func in old_names.get(name).into_iter().flatten() {
+                old_to_new.insert(*old_func, new);
             }
         }
 
-        let get_old = |old: &Node| -> Option<Node> {
+        let get_new = |old: &Node| -> Vec<Node> {
             match old {
-                Node::Function(id) => old_to_new.get(id).map(|new_id| Node::Function(**new_id)),
-                Node::DataSymbol(id) => Some(Node::DataSymbol(*id)),
+                Node::Function(id) => (old_to_new.get(id).into_iter().copied().flatten())
+                    .map(|new| Node::Function(*new))
+                    .collect(),
+                Node::DataSymbol(id) => vec![Node::DataSymbol(*id)],
             }
         };
 
@@ -968,73 +1171,35 @@ impl<'a> Splitter<'a> {
         // wasm-bindgen will dissolve describe functions into the shim functions, but we don't have a
         // sense of lining up old to new, so we just assume everything ends up in the main chunk.
         let mut lost_children = HashSet::new();
-        self.call_graph = original
-            .call_graph
-            .iter()
-            .flat_map(|(old, children)| {
-                // If the old function isn't in the new module, we need to move all its descendents into the main chunk
-                let Some(new) = get_old(old) else {
-                    for child in children {
-                        fn descend(
-                            lost_children: &mut HashSet<Node>,
-                            old_graph: &HashMap<Node, HashSet<Node>>,
-                            node: Node,
-                        ) {
-                            if !lost_children.insert(node) {
-                                return;
-                            }
-
-                            if let Some(children) = old_graph.get(&node) {
-                                for child in children {
-                                    descend(lost_children, old_graph, *child);
-                                }
-                            }
-                        }
-
-                        descend(&mut lost_children, &original.call_graph, *child);
-                    }
-                    return None;
-                };
-
-                let mut new_children = HashSet::new();
-                for child in children {
-                    if let Some(new) = get_old(child) {
-                        new_children.insert(new);
+        for (old, children) in original.call_graph.iter() {
+            let new = get_new(old);
+            // If the old function isn't in the new module, we need to move all its descendents into the main chunk
+            if new.is_empty() {
+                let mut queue: Vec<Node> = children.iter().copied().collect();
+                while let Some(node) = queue.pop() {
+                    if lost_children.insert(node) {
+                        queue.extend(original.call_graph.get(&node).into_iter().flatten());
                     }
                 }
-
-                Some((new, new_children))
-            })
-            .collect();
-
-        let mut recovered_children = HashSet::new();
-        for lost in lost_children {
-            match lost {
-                // Functions need to be found - the wasm describe functions are usually completely dissolved
-                Node::Function(id) => {
-                    let func = original.module.funcs.get(id);
-                    let name = func.name.as_ref().unwrap();
-                    if let Some(entry) = new_names.get(name) {
-                        recovered_children.insert(Node::Function(*entry));
-                    }
-                }
-
-                // Data symbols are unchanged and fine to remap
-                Node::DataSymbol(id) => {
-                    recovered_children.insert(Node::DataSymbol(id));
-                }
+            }
+            let children: Vec<Node> = children.iter().flat_map(&get_new).collect();
+            for node in new {
+                self.call_graph
+                    .entry(node)
+                    .or_default()
+                    .extend(children.iter().copied());
             }
         }
 
         // We're going to attach the recovered children to the main function
         let main_fn = self.source_module.funcs.by_name("main").context("Failed to find `main` function - was this built with LTO, --emit-relocs, and debug symbols?")?;
-        let main_fn_entry = new_call_graph.entry(Node::Function(main_fn)).or_default();
-        main_fn_entry.extend(recovered_children);
+        let main_fn_entry = self.call_graph.entry(Node::Function(main_fn)).or_default();
+        main_fn_entry.extend(lost_children.iter().flat_map(&get_new));
 
         // Also attach any truly new symbols to the main function. Usually these are the shim functions
         for (name, new) in new_names.iter() {
             if !old_names.contains_key(name) {
-                main_fn_entry.insert(Node::Function(*new));
+                main_fn_entry.extend(new.iter().map(|id| Node::Function(*id)));
             }
         }
 
@@ -1076,8 +1241,28 @@ impl<'a> Splitter<'a> {
             split.reachable_graph = reachable_graph(&self.call_graph, &roots);
         });
 
-        // And then the reachability graph for main
-        self.main_graph = reachable_graph(&self.call_graph, &self.main_roots());
+        // And then the reachability graph for main. What nothing seems to reach stays in main, with
+        // all it calls: main keeps such a function, so it must find what it needs.
+        let mut roots = self.main_roots();
+        let reached: HashSet<Node> = (self.split_points.iter())
+            .flat_map(|split| split.reachable_graph.iter().copied())
+            .collect();
+        let main = reachable_graph(&self.call_graph, &roots);
+        roots.extend(
+            (self.source_module.funcs.iter())
+                .map(|func| Node::Function(func.id()))
+                .filter(|node| !main.contains(node) && !reached.contains(node)),
+        );
+        self.main_graph = reachable_graph(&self.call_graph, &roots);
+
+        let mut seen = HashSet::new();
+        for split in self.split_points.iter() {
+            for node in split.reachable_graph.difference(&self.main_graph) {
+                if matches!(node, Node::DataSymbol(_)) && !seen.insert(*node) {
+                    self.shared_data.insert(*node);
+                }
+            }
+        }
 
         // And then the symbols shared between all
         self.shared_symbols = {
@@ -1189,30 +1374,29 @@ fn parse_module_with_ids(
 struct ModuleWithRelocations<'a> {
     module: Module,
     symbols: Vec<SymbolInfo<'a>>,
-    names_to_funcs: HashMap<String, FunctionId>,
+    /// Functions by their index: identical ones are merged by the compiler, so several symbols name
+    /// one function and the name section knows only one of the names.
+    funcs_by_index: Vec<FunctionId>,
     call_graph: HashMap<Node, HashSet<Node>>,
     parents: HashMap<Node, HashSet<Node>>,
     relocation_map: HashMap<Node, Vec<RelocationEntry>>,
     data_symbols: BTreeMap<usize, DataSymbol>,
+    data_nodes: HashMap<usize, usize>,
     data_section_range: Range<usize>,
 }
 
 impl<'a> ModuleWithRelocations<'a> {
     fn new(bytes: &'a [u8]) -> Result<Self> {
-        let module = Module::from_buffer(bytes)?;
+        let (module, funcs_by_index, _) = parse_module_with_ids(bytes)?;
         let raw_data = parse_bytes_to_data_segment(bytes)?;
-        let names_to_funcs = module
-            .funcs
-            .iter()
-            .flat_map(|f| Some((f.name.clone()?, f.id())))
-            .collect();
 
         let mut module = Self {
             module,
             data_symbols: raw_data.data_symbols,
+            data_nodes: raw_data.data_nodes,
             data_section_range: raw_data.data_range,
             symbols: raw_data.symbols,
-            names_to_funcs,
+            funcs_by_index,
             call_graph: Default::default(),
             relocation_map: Default::default(),
             parents: Default::default(),
@@ -1313,6 +1497,9 @@ impl<'a> ModuleWithRelocations<'a> {
             .entries()
             .into_iter()
             .flatten()
+            // Its index is a type's, not a symbol's: read as one, every indirect call would
+            // seem to reach whatever symbol has that number.
+            .filter(|entry| entry.ty != RelocationType::TypeIndexLeb)
             .collect();
 
         Ok(relocations)
@@ -1324,27 +1511,13 @@ impl<'a> ModuleWithRelocations<'a> {
     /// when building the source module.
     fn get_symbol_dep_node(&self, index: usize) -> Result<Option<Node>> {
         let res = match self.symbols[index] {
-            SymbolInfo::Data { .. } => Some(Node::DataSymbol(index)),
-            SymbolInfo::Func { name, .. } => Some(Node::Function({
-                let name = name.context(
-                    "Function symbol has no name - did you forget to enable debug symbols",
-                )?;
-
-                let func_id = self.names_to_funcs.get(name);
-
-                // wbindgen will synthesize some functions that don't exist in the original module (eg describe functions)
-                // Previously this was a hard error, but now we just ignore it. It used to mean that the user
-                let Some(res) = func_id else {
-                    if !name.contains("__wbindgen_") {
-                        tracing::error!(
-                            "Could not find function symbol {name:?} in module - was this built with LTO, --emit-relocs, and debug symbols? Ignoring."
-                        );
-                    }
-                    return Ok(None);
-                };
-
-                *res
-            })),
+            SymbolInfo::Data { .. } => self.data_nodes.get(&index).copied().map(Node::DataSymbol),
+            SymbolInfo::Func { index, .. } => Some(Node::Function(
+                *self
+                    .funcs_by_index
+                    .get(index as usize)
+                    .context("A function symbol names no function")?,
+            )),
 
             _ => None,
         };
@@ -1464,7 +1637,11 @@ fn reachable_graph(deps: &HashMap<Node, HashSet<Node>>, roots: &HashSet<Node>) -
 struct RawDataSection<'a> {
     data_range: Range<usize>,
     symbols: Vec<SymbolInfo<'a>>,
+    /// Each piece of data under the first symbol that names it.
     data_symbols: BTreeMap<usize, DataSymbol>,
+    /// Every symbol's piece in `data_symbols`: the linker merges equal constants, so several can
+    /// name the same bytes, and what one of them needs the others need.
+    data_nodes: HashMap<usize, usize>,
 }
 
 #[derive(Debug)]
@@ -1508,8 +1685,8 @@ fn parse_bytes_to_data_segment(bytes: &[u8]) -> Result<RawDataSection<'_>> {
         }
     }
 
-    // Accumulate the data symbols into a btreemap for later use
-    let mut data_symbols = BTreeMap::new();
+    // Accumulate the data symbols, in the order of their bytes
+    let mut found = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
         let SymbolInfo::Data {
             symbol: Some(symbol),
@@ -1530,21 +1707,39 @@ fn parse_bytes_to_data_segment(bytes: &[u8]) -> Result<RawDataSection<'_>> {
             data_segment.range.end - data_segment.data.len() + (symbol.offset as usize);
         let range = offset..(offset + symbol.size as usize);
 
-        data_symbols.insert(
+        found.push(DataSymbol {
             index,
-            DataSymbol {
-                index,
-                range,
-                segment_offset: symbol.offset as usize,
-                symbol_size: symbol.size as usize,
-                which_data_segment: symbol.index as usize,
-            },
-        );
+            range,
+            segment_offset: symbol.offset as usize,
+            symbol_size: symbol.size as usize,
+            which_data_segment: symbol.index as usize,
+        });
     }
+    found.sort_by_key(|symbol| (symbol.range.start, symbol.index));
+
+    let mut data_nodes = HashMap::new();
+    let mut pieces: Vec<DataSymbol> = Vec::new();
+    for symbol in found {
+        match pieces.last_mut() {
+            Some(piece) if symbol.range.start < piece.range.end => {
+                data_nodes.insert(symbol.index, piece.index);
+                piece.range.end = piece.range.end.max(symbol.range.end);
+                piece.symbol_size = piece.range.len();
+            }
+            _ => {
+                data_nodes.insert(symbol.index, symbol.index);
+                pieces.push(symbol);
+            }
+        }
+    }
+    let data_symbols = (pieces.into_iter())
+        .map(|piece| (piece.index, piece))
+        .collect();
 
     Ok(RawDataSection {
         data_range,
         symbols,
         data_symbols,
+        data_nodes,
     })
 }
