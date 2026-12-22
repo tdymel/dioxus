@@ -97,12 +97,16 @@ impl<'dom, 'ctx, 'writer, 'mutation> DiffState<'dom, 'ctx, 'writer, 'mutation> {
         result
     }
 
-    pub(crate) fn enter_context(&mut self, mount: MountId, old: &'ctx VNode, new: &'ctx VNode) {
-        let context = self.context.map_or_else(
-            || DiffContext::new(mount, old, new),
-            |context| context.enter(mount, old, new),
-        );
-        self.context = Some(context);
+    /// Make `frame` the vnode being diffed, inside `parent`, the state's context until now.
+    pub(crate) fn enter_context(
+        &mut self,
+        frame: DiffFrame<'ctx>,
+        parent: Option<&'ctx DiffContext<'ctx>>,
+    ) {
+        self.context = Some(DiffContext {
+            current: frame,
+            parent,
+        });
     }
 }
 
@@ -119,38 +123,27 @@ impl<'a> DiffFrame<'a> {
     }
 }
 
-/// Diff-local view of the active vnode and its parent while children are being
+/// Diff-local view of the active vnode and all it is inside of while children are being
 /// reconciled.
 ///
 /// The committed mount table still points at the old vnode while a same-template frame is being
 /// diffed, so placement resolution needs these temporary old/new pairs to reason about slots inside
-/// the active vnode and sibling order in the active parent.
+/// the active vnode and sibling order in each ancestor: one without DOM of its own is placed beside
+/// its parent's siblings, however far up, and those before it have been diffed already.
 #[derive(Clone, Copy)]
 pub(crate) struct DiffContext<'a> {
     current: DiffFrame<'a>,
-    parent: Option<DiffFrame<'a>>,
+    parent: Option<&'a DiffContext<'a>>,
 }
 
 impl<'a> DiffContext<'a> {
-    pub(crate) fn new(mount: MountId, old: &'a VNode, new: &'a VNode) -> Self {
-        Self {
-            current: DiffFrame { mount, old, new },
-            parent: None,
-        }
-    }
-
-    pub(crate) fn enter(self, mount: MountId, old: &'a VNode, new: &'a VNode) -> Self {
-        Self {
-            current: DiffFrame { mount, old, new },
-            parent: Some(self.current),
-        }
-    }
-
     pub(crate) fn for_mount(self, mount: MountId) -> Option<DiffFrame<'a>> {
-        if self.current.mount == mount {
-            Some(self.current)
-        } else {
-            self.parent.filter(|frame| frame.mount == mount)
+        let mut context = &self;
+        loop {
+            if context.current.mount == mount {
+                return Some(context.current);
+            }
+            context = context.parent?;
         }
     }
 }

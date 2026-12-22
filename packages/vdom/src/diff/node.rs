@@ -77,6 +77,7 @@ impl<'a> DiffFrame<'a> {
         let new = self.new;
 
         let current_mount = self.mount;
+        let parent = state.context();
         let mut state = state.reborrow_for_mount(current_mount);
 
         // If the templates are different, we need to replace the entire template.
@@ -92,7 +93,7 @@ impl<'a> DiffFrame<'a> {
             return created.mount;
         }
 
-        state.enter_context(current_mount, old, new);
+        state.enter_context(self, parent.as_ref());
 
         // If the templates are the same, we don't need to do anything, except copy over the mount information
         if old == new {
