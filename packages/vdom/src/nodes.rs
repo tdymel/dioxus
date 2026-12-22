@@ -817,11 +817,13 @@ impl IntoVNode for &Option<Element> {
 
 /// `for x in xs { { let y = f(x); rsx! { Row { key: "{y}" } } } }`: the block hides the key inside the
 /// loop's own node, and rows without one are matched by their place. Give each the key it holds, if
-/// all of them hold one of their own.
+/// all of them are nothing but such a block and hold one of their own.
 fn lift_keys(nodes: &mut [VNode]) {
     fn held(node: &VNode) -> Option<&str> {
+        // An element around it is the row, kept by its place as written.
+        let bare = node.template().decoded_ops().len() == 0;
         match (node.key(), node.dynamic_node_values()) {
-            (None, [DynamicNode::Fragment(inner)]) => match inner.as_slice() {
+            (None, [DynamicNode::Fragment(inner)]) if bare => match inner.as_slice() {
                 [only] => only.key(),
                 _ => None,
             },
