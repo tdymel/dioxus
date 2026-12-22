@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::c_void,
     future::Future,
     pin::Pin,
@@ -101,14 +101,18 @@ impl<Args, Ret> LazyLoader<Args, Ret> {
         }
     }
 
-    /// Load the lazy loader, returning an boolean indicating whether it loaded successfully
+    /// Load the lazy loader, returning an boolean indicating whether it loaded successfully. A load
+    /// that failed is tried again by the next call.
     pub async fn load(&'static self) -> bool {
-        *self.key.with(|inner| inner.lazy.clone()).as_ref().await
+        LazySplitLoader::ensure_loaded(self.key).await
     }
 
     /// Call the lazy loader with the given arguments
     pub fn call(&'static self, args: Args) -> Result<Ret> {
-        let Some(true) = self.key.with(|inner| inner.lazy.try_get().copied()) else {
+        let Some(true) = self
+            .key
+            .with(|inner| inner.lazy.borrow().try_get().copied())
+        else {
             return Err(SplitLoaderError::FailedToLoad);
         };
 
@@ -121,7 +125,8 @@ type LoadCallbackFn = unsafe extern "C" fn(*const c_void, bool) -> ();
 type LoadFn = unsafe extern "C" fn(LoadCallbackFn, *const c_void) -> ();
 
 pub struct LazySplitLoader {
-    lazy: Pin<Rc<Lazy>>,
+    lazy: RefCell<Pin<Rc<Lazy>>>,
+    load: Option<LoadFn>,
 }
 
 impl LazySplitLoader {
@@ -134,33 +139,39 @@ impl LazySplitLoader {
     #[doc(hidden)]
     pub unsafe fn new(load: LoadFn) -> Self {
         Self {
-            lazy: Rc::pin(Lazy::new({
-                SplitLoaderFuture {
-                    loader: Rc::new(SplitLoader {
-                        state: Cell::new(SplitLoaderState::Deferred(load)),
-                        waker: Cell::new(None),
-                    }),
-                }
-            })),
+            lazy: RefCell::new(Self::starting(SplitLoaderState::Deferred(load))),
+            load: Some(load),
         }
     }
 
     fn preloaded() -> Self {
         Self {
-            lazy: Rc::pin(Lazy::new({
-                SplitLoaderFuture {
-                    loader: Rc::new(SplitLoader {
-                        state: Cell::new(SplitLoaderState::Completed(true)),
-                        waker: Cell::new(None),
-                    }),
-                }
-            })),
+            lazy: RefCell::new(Self::starting(SplitLoaderState::Completed(true))),
+            load: None,
         }
+    }
+
+    fn starting(state: SplitLoaderState) -> Pin<Rc<Lazy>> {
+        Rc::pin(Lazy::new(SplitLoaderFuture {
+            loader: Rc::new(SplitLoader {
+                state: Cell::new(state),
+                waker: Cell::new(None),
+            }),
+        }))
+    }
+
+    /// The load under way or done; a new one after one that failed.
+    fn current(&self) -> Pin<Rc<Lazy>> {
+        let mut lazy = self.lazy.borrow_mut();
+        if let (Some(false), Some(load)) = (lazy.try_get().copied(), self.load) {
+            *lazy = Self::starting(SplitLoaderState::Deferred(load));
+        }
+        lazy.clone()
     }
 
     /// Wait for the lazy loader to load
     pub async fn ensure_loaded(loader: &'static std::thread::LocalKey<LazySplitLoader>) -> bool {
-        *loader.with(|inner| inner.lazy.clone()).as_ref().await
+        *loader.with(Self::current).as_ref().await
     }
 }
 
@@ -210,5 +221,34 @@ impl Future for SplitLoaderFuture {
             }
             SplitLoaderState::Completed(value) => Poll::Ready(value),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_load_that_failed_is_tried_again_and_one_that_worked_is_not() {
+        thread_local! {
+            static ASKED: Cell<usize> = const { Cell::new(0) };
+            static LOADER: LazySplitLoader = unsafe { LazySplitLoader::new(load) };
+        }
+        unsafe extern "C" fn load(done: LoadCallbackFn, data: *const c_void) {
+            ASKED.set(ASKED.get() + 1);
+            unsafe { done(data, ASKED.get() == 2) };
+        }
+        fn loads() -> bool {
+            let mut loading = Box::pin(LazySplitLoader::ensure_loaded(&LOADER));
+            let mut context = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(loaded) = loading.as_mut().poll(&mut context) {
+                    return loaded;
+                }
+            }
+        }
+
+        assert_eq!([loads(), loads(), loads()], [false, true, true]);
+        assert_eq!(ASKED.get(), 2);
     }
 }
