@@ -58,3 +58,52 @@ fn earlier_sibling_nested_child_changes_template() {
         oracle.assert_matches_vdom(&dom);
     }
 }
+
+/// A part that comes as its neighbour goes, each with nothing drawn for some levels up: it is placed beside
+/// what its ancestors' siblings are now, not the one just removed, whose mount others have by then.
+#[test]
+fn a_nested_part_comes_as_its_neighbour_goes() {
+    #[component]
+    fn Leaves() -> Element {
+        rsx! { p { "leaves" } }
+    }
+
+    #[component]
+    fn Comes() -> Element {
+        rsx! {
+            for n in 0..3 { Leaves { key: "{n}" } }
+        }
+    }
+
+    #[component]
+    fn Wraps(children: Element) -> Element {
+        rsx! { div { {children} } }
+    }
+
+    fn app() -> Element {
+        let first = generation() % 2 == 0;
+        rsx! {
+            Wraps {
+                if first { Leaves {} }
+                if generation() > 100 {
+                    "never"
+                } else {
+                    match first {
+                        true => rsx! {},
+                        false => rsx! { Comes {} },
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dom = VirtualDom::new(app);
+    let mut oracle = RendererOracle::new();
+    oracle.rebuild(&mut dom);
+    oracle.assert_matches_vdom(&dom);
+    for _ in 0..4 {
+        dom.mark_dirty(ScopeId::APP);
+        oracle.render(&mut dom);
+        oracle.assert_matches_vdom(&dom);
+    }
+}
