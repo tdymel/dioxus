@@ -677,3 +677,49 @@ fn assert_common_identities_preserved(
         }
     }
 }
+
+/// A block around a loop's node keeps the node's key: the rows that stay are not made again.
+#[test]
+fn a_key_inside_a_block_is_the_rows() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MADE: Cell<usize> = const { Cell::new(0) };
+        static ROWS: Cell<&'static [u32]> = const { Cell::new(&[]) };
+    }
+
+    #[component]
+    fn Row(row: u32) -> Element {
+        let first = use_hook(|| {
+            MADE.set(MADE.get() + 1);
+            row
+        });
+        assert_eq!(first, row);
+        rsx! { "{row}" }
+    }
+
+    fn app() -> Element {
+        rsx! {
+            for row in ROWS.get().iter().copied() {
+                {
+                    let double = row * 2;
+                    rsx! {
+                        Row { key: "{double}", row }
+                    }
+                }
+            }
+        }
+    }
+
+    ROWS.set(&[1, 2, 3, 4]);
+    let mut dom = VirtualDom::new(app);
+    dom.rebuild_in_place();
+    assert_eq!(MADE.get(), 4);
+    for rows in [&[3, 4][..], &[4, 1, 3], &[]] {
+        ROWS.set(rows);
+        dom.mark_dirty(ScopeId::APP);
+        dom.render_immediate(&mut dioxus_vdom::NoOpMutations);
+    }
+    // Only the first row, which had gone.
+    assert_eq!(MADE.get(), 5);
+}
