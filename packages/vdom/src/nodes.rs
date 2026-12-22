@@ -11,6 +11,7 @@ use std::ops::Deref;
 use std::rc::Rc;
 use std::{
     any::{Any, TypeId},
+    collections::HashSet,
     fmt::{Arguments, Debug},
 };
 
@@ -814,6 +815,40 @@ impl IntoVNode for &Option<Element> {
     }
 }
 
+/// `for x in xs { { let y = f(x); rsx! { Row { key: "{y}" } } } }`: the block hides the key inside the
+/// loop's own node, and rows without one are matched by their place. Give each the key it holds, if
+/// all of them hold one of their own.
+fn lift_keys(nodes: &mut [VNode]) {
+    fn held(node: &VNode) -> Option<&str> {
+        match (node.key(), node.dynamic_node_values()) {
+            (None, [DynamicNode::Fragment(inner)]) => match inner.as_slice() {
+                [only] => only.key(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    // The loop's first node tells for most lists that there is nothing to do.
+    let mut keys = HashSet::new();
+    if !nodes
+        .iter()
+        .all(|node| held(node).is_some_and(|key| keys.insert(key)))
+    {
+        return;
+    }
+    // Made just now, so nobody else holds them; if somebody does, none gets one.
+    if nodes.iter().any(|node| Rc::strong_count(&node.vnode) > 1) {
+        return;
+    }
+    for node in nodes {
+        let key = held(node).map(str::to_string);
+        if let Some(vnode) = Rc::get_mut(&mut node.vnode) {
+            vnode.view.set_key(key);
+        }
+    }
+}
+
 // Note that we're using the E as a generic but this is never crafted anyways.
 pub struct FromNodeIterator;
 impl<T, I> IntoDynNode<FromNodeIterator> for T
@@ -823,7 +858,9 @@ where
 {
     #[inline]
     fn into_dyn_node(self) -> DynamicNode {
-        DynamicNode::Fragment(self.into_iter().map(|node| node.into_vnode()).collect())
+        let mut nodes: Vec<VNode> = self.into_iter().map(|node| node.into_vnode()).collect();
+        lift_keys(&mut nodes);
+        DynamicNode::Fragment(nodes)
     }
 }
 
