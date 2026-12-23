@@ -1780,16 +1780,22 @@ impl BuildRequest {
         if self.bundle == BundleFormat::Android {
             cargo_args.push("-Clink-arg=-Wl,--build-id=sha1".to_string());
 
-            // What's looked up by name at runtime: `main` (`dlsym`), the JNI functions, and the metadata we read.
+            // What's looked up by name at runtime: `main` (`dlsym`), the JNI functions, a `NativeActivity`'s start,
+            // and the metadata we read.
             // `--export-dynamic` exports every function instead, which is also what keeps the linker from
             // dropping the unused ones: a large app was twice its size. Hot patches are linked against any of them.
             // Another symbol an app looks up by name: `-Clink-arg=-Wl,--export-dynamic-symbol=<name>`.
             match build_mode {
                 BuildMode::Base => {
                     cargo_args.extend(
-                        ["main", "Java_*", "JNI_*", "__ASSETS__*"].map(|symbol| {
-                            format!("-Clink-arg=-Wl,--export-dynamic-symbol={symbol}")
-                        }),
+                        [
+                            "main",
+                            "Java_*",
+                            "JNI_*",
+                            "ANativeActivity_onCreate",
+                            "__ASSETS__*",
+                        ]
+                        .map(|symbol| format!("-Clink-arg=-Wl,--export-dynamic-symbol={symbol}")),
                     );
                     if self.strips_at_link(build_mode) {
                         cargo_args.push("-Clink-arg=-Wl,--strip-all".to_string());
