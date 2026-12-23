@@ -256,3 +256,36 @@ enum QueryResultData {
     #[serde(rename = "drop")]
     Drop,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A paused event loop takes a script's message and the drop of its channel in one go.
+    #[test]
+    fn a_dropped_query_stays_until_its_messages_are_read() {
+        let engine = QueryEngine::default();
+        let (channel_sender, mut messages) = futures_channel::mpsc::unbounded();
+        let id = engine.active_requests.slab.borrow_mut().insert(QueryEntry {
+            channel_sender,
+            return_sender: None,
+            owner: None,
+        });
+        let held = || engine.active_requests.slab.borrow().contains(id);
+
+        engine.send(QueryResult {
+            id,
+            data: QueryResultData::Send { data: 1.into() },
+        });
+        engine.send(QueryResult {
+            id,
+            data: QueryResultData::Drop,
+        });
+        engine.release_dropped();
+        assert!(held(), "its message is unread");
+
+        assert_eq!(messages.try_recv().ok(), Some(Value::from(1)));
+        engine.release_dropped();
+        assert!(!held());
+    }
+}
